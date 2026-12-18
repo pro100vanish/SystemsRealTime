@@ -2,14 +2,16 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <limits>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
-struct TrajectoryPoint {
+struct Position {
     double x;
     double y;
 };
@@ -20,9 +22,9 @@ template <typename T>
 struct StackNode {
     using Ptr = StackNode<T>*;
 
-    T payload;
+    T payload{};
     Ptr next{nullptr};
-    uint64_t ver{0};
+    std::uint64_t ver{0};
 };
 
 template <typename T>
@@ -31,14 +33,15 @@ public:
     using NodeType = StackNode<T>;
     using NodePtr = NodeType*;
     using AtomicPtr = std::atomic<NodePtr>;
-    using AtomicVer = std::atomic<uint64_t>;
+    using AtomicVer = std::atomic<std::uint64_t>;
 
-    explicit VersionedLfStack(std::size_t reader_slots) : slot_count_(reader_slots) {
+    explicit VersionedLfStack(std::size_t reader_slots)
+        : reader_versions_(new AtomicVer[reader_slots]),
+          slot_count_(reader_slots) {
         top_.head.store(nullptr, std::memory_order_relaxed);
         top_.ver.store(0, std::memory_order_relaxed);
         halted_.store(false, std::memory_order_relaxed);
 
-        reader_versions_ = new AtomicVer[slot_count_];
         for (std::size_t i = 0; i < slot_count_; ++i) {
             reader_versions_[i].store(0, std::memory_order_relaxed);
         }
@@ -48,38 +51,40 @@ public:
     VersionedLfStack& operator=(const VersionedLfStack&) = delete;
 
     ~VersionedLfStack() {
-        while (pop_top()) {
+        NodePtr cur = top_.head.load(std::memory_order_relaxed);
+        while (cur != nullptr) {
+            NodePtr next = cur->next;
+            delete cur;
+            cur = next;
         }
-        for (NodePtr dead : retired_) {
-            delete dead;
+        for (const RetiredEntry& dead : retired_) {
+            delete dead.node;
         }
         delete[] reader_versions_;
     }
 
     bool acquire_snapshot(std::size_t slot_id, NodePtr& out_head) {
-        auto& slot_ver = reader_versions_[slot_id];
-        while (slot_ver.load(std::memory_order_acquire) ==
-               top_.ver.load(std::memory_order_acquire)) {
+        AtomicVer& slot_ver = reader_versions_[slot_id];
+
+        while (true) {
             if (halted_.load(std::memory_order_acquire)) {
+                slot_ver.store(0, std::memory_order_release);
                 return false;
             }
-            std::this_thread::yield();
-        }
 
-        uint64_t observed = slot_ver.load(std::memory_order_acquire);
-        while (!slot_ver.compare_exchange_weak(
-            observed,
-            top_.ver.load(std::memory_order_acquire),
-            std::memory_order_acq_rel,
-            std::memory_order_acquire)) {
-            if (halted_.load(std::memory_order_acquire)) {
-                return false;
+            const std::uint64_t v_before = top_.ver.load(std::memory_order_acquire);
+            slot_ver.store(v_before, std::memory_order_seq_cst);
+
+            NodePtr head_snap = top_.head.load(std::memory_order_seq_cst);
+            const std::uint64_t v_after = top_.ver.load(std::memory_order_acquire);
+
+            if (v_before == v_after) {
+                out_head = head_snap;
+                return true;
             }
+
             std::this_thread::yield();
         }
-
-        out_head = top_.head.load(std::memory_order_acquire);
-        return true;
     }
 
     void release_snapshot(std::size_t slot_id) {
@@ -87,13 +92,15 @@ public:
     }
 
     void push_value(T val) {
+        const std::uint64_t next_ver = top_.ver.load(std::memory_order_relaxed) + 1;
+
         NodePtr fresh = new NodeType;
         fresh->payload = std::move(val);
         fresh->next = top_.head.load(std::memory_order_relaxed);
-        fresh->ver = top_.ver.load(std::memory_order_relaxed) + 1;
+        fresh->ver = next_ver;
 
         top_.head.store(fresh, std::memory_order_release);
-        top_.ver.fetch_add(1, std::memory_order_release);
+        top_.ver.store(next_ver, std::memory_order_seq_cst);
     }
 
     bool pop_top() {
@@ -102,15 +109,13 @@ public:
             return false;
         }
 
+        const std::uint64_t next_ver = top_.ver.load(std::memory_order_relaxed) + 1;
         NodePtr next_node = current->next;
-        if (next_node != nullptr) {
-            next_node->ver = top_.ver.load(std::memory_order_relaxed) + 1;
-        }
 
         top_.head.store(next_node, std::memory_order_release);
-        top_.ver.fetch_add(1, std::memory_order_release);
+        top_.ver.store(next_ver, std::memory_order_seq_cst);
 
-        reclaim_nodes(current);
+        reclaim_nodes(current, next_ver);
         return true;
     }
 
@@ -122,31 +127,36 @@ public:
         return halted_.load(std::memory_order_acquire);
     }
 
-    uint64_t current_version() const {
+    std::uint64_t current_version() const {
         return top_.ver.load(std::memory_order_acquire);
     }
 
 private:
-    void reclaim_nodes(NodePtr removed) {
-        retired_.push_back(removed);
+    struct RetiredEntry {
+        NodePtr node;
+        std::uint64_t retired_at_ver;
+    };
 
-        uint64_t floor_ver = (std::numeric_limits<uint64_t>::max)();
+    void reclaim_nodes(NodePtr removed, std::uint64_t retired_ver) {
+        retired_.push_back(RetiredEntry{removed, retired_ver});
+
+        std::uint64_t floor_ver = std::numeric_limits<std::uint64_t>::max();
         for (std::size_t i = 0; i < slot_count_; ++i) {
-            uint64_t v = reader_versions_[i].load(std::memory_order_acquire);
-            if (v == 0) {
-                continue;
+            const std::uint64_t v = reader_versions_[i].load(std::memory_order_seq_cst);
+            if (v != 0) {
+                floor_ver = std::min(floor_ver, v);
             }
-            floor_ver = std::min<uint64_t>(floor_ver, v);
         }
 
-        for (std::size_t i = 0; i < retired_.size();) {
-            if (retired_[i]->ver < floor_ver) {
-                delete retired_[i];
-                retired_.erase(retired_.begin() + static_cast<std::ptrdiff_t>(i));
+        std::size_t write_pos = 0;
+        for (std::size_t i = 0; i < retired_.size(); ++i) {
+            if (retired_[i].retired_at_ver < floor_ver) {
+                delete retired_[i].node;
             } else {
-                ++i;
+                retired_[write_pos++] = retired_[i];
             }
         }
+        retired_.resize(write_pos);
     }
 
     struct HeadState {
@@ -157,23 +167,23 @@ private:
     HeadState top_;
     AtomicVer* reader_versions_{nullptr};
     std::size_t slot_count_{0};
-    std::vector<NodePtr> retired_;
+    std::vector<RetiredEntry> retired_;
     std::atomic<bool> halted_{false};
 };
 
-} // namespace lf
+}  // namespace lf
 
 double parabola_y(double x) {
     return -(x * x) + 4.0 * x;
 }
 
-bool snapshot_is_valid(lf::StackNode<TrajectoryPoint>* head, double step_h, double eps) {
+bool snapshot_is_valid(const lf::StackNode<Position>* head, double step_h, double eps) {
     if (head == nullptr) {
         return true;
     }
 
-    const lf::StackNode<TrajectoryPoint>* cursor = head;
-    const lf::StackNode<TrajectoryPoint>* above = nullptr;
+    const lf::StackNode<Position>* cursor = head;
+    const lf::StackNode<Position>* above = nullptr;
 
     while (cursor != nullptr) {
         const double px = cursor->payload.x;
@@ -210,11 +220,11 @@ int main() {
     constexpr int kRunSeconds = 10;
     constexpr unsigned int kSeed = 42;
 
-    lf::VersionedLfStack<TrajectoryPoint> bell_stack(kReaders);
+    lf::VersionedLfStack<Position> bell_stack(kReaders);
 
-    std::atomic<uint64_t> published_versions{0};
-    std::vector<uint64_t> checked_snapshots(kReaders, 0);
-    std::vector<uint64_t> mismatch_count(kReaders, 0);
+    std::atomic<std::uint64_t> published_versions{0};
+    std::vector<std::uint64_t> checked_snapshots(kReaders, 0);
+    std::vector<std::uint64_t> mismatch_count(kReaders, 0);
 
     std::thread writer([&]() {
         std::mt19937 rng(kSeed);
@@ -225,7 +235,7 @@ int main() {
             const int to_add = batch_dist(rng);
             for (int step = 0; step < to_add && idx <= kSubdivisions && !bell_stack.is_halted(); ++step) {
                 const double x = 4.0 * static_cast<double>(idx) / static_cast<double>(kSubdivisions);
-                bell_stack.push_value(TrajectoryPoint{x, parabola_y(x)});
+                bell_stack.push_value(Position{x, parabola_y(x)});
                 published_versions.fetch_add(1, std::memory_order_relaxed);
                 ++idx;
             }
@@ -245,7 +255,7 @@ int main() {
     for (std::size_t r_id = 0; r_id < kReaders; ++r_id) {
         readers.emplace_back([&, r_id]() {
             while (!bell_stack.is_halted()) {
-                lf::StackNode<TrajectoryPoint>* snap_head = nullptr;
+                lf::StackNode<Position>* snap_head = nullptr;
                 if (bell_stack.acquire_snapshot(r_id, snap_head)) {
                     const bool ok = snapshot_is_valid(snap_head, kStepH, kEps);
                     checked_snapshots[r_id] += 1;
