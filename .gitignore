@@ -1,19 +1,65 @@
-
+# Каталоги сборки и кэша
 build/
 **/build/
-
+out/
+**/out/
+cmake-build-*/
 .cache/
 **/.cache/
 
+# Артефакты CMake
 CMakeFiles/
 **/CMakeFiles/
 CMakeCache.txt
 **/CMakeCache.txt
 cmake_install.cmake
 **/cmake_install.cmake
+CTestTestfile.cmake
 compile_commands.json
+**/compile_commands.json
+Testing/
 
+# Скомпилированные и отладочные файлы (Linux / Windows)
 *.o
+*.obj
 *.a
+*.lib
 *.so
+*.so.*
+*.dylib
+*.dll
 *.out
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.idb
+core
+core.*
+vgcore.*
+
+# Visual Studio и MSVC
+.vs/
+Debug/
+Release/
+x64/
+x86/
+*.sln
+*.vcxproj
+*.vcxproj.*
+*.user
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+
+# Code - OSS / VS Code
+.vscode/
+**/.vscode/
+
+# Временные файлы редакторов и ОС
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
